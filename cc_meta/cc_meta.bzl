@@ -677,8 +677,9 @@ def _cc_meta_aspect_impl(target, ctx):
             # Generate a shallow list of includes, without system includes, which will later be
             # checked against the exports of direct dependencies.
 
-            # Create a temporary file as 'source.cc.cc_meta_include_for_target_name' because the same
-            # source could appear in multiple targets (naughty!).
+            # Create a temporary file under '<target>_cc_meta/' so it cannot collide with
+            # a target output whose name matches a source subdirectory (e.g. a binary named
+            # 'hash_maps' with source 'hash_maps/mod.cppm') or with other targets sharing a source.
             if paths.starts_with(f.short_path, target.label.package):
                 f_pkg_rel_path = paths.relativize(f.short_path, target.label.package)
             else:
@@ -687,8 +688,9 @@ def _cc_meta_aspect_impl(target, ctx):
                     "%x" % abs(hash(f.dirname)),
                     f.basename,
                 )
+            f_meta_path = paths.join(target.label.name + "_cc_meta", f_pkg_rel_path)
             incl_file = ctx.actions.declare_file(
-                f_pkg_rel_path + ".cc_meta_includes_for_" + target.label.name,
+                f_meta_path + ".cc_meta_includes_for_" + target.label.name,
             )
             incl_files.append(incl_file)
 
@@ -761,7 +763,7 @@ def _cc_meta_aspect_impl(target, ctx):
             )
 
             incl_macros_file = ctx.actions.declare_file(
-                f_pkg_rel_path + ".cc_meta_macros_for_" + target.label.name + ".json",
+                f_meta_path + ".cc_meta_macros_for_" + target.label.name + ".json",
             )
             ctx.actions.write(
                 output = incl_macros_file,
@@ -771,10 +773,8 @@ def _cc_meta_aspect_impl(target, ctx):
             # Generate a deep list of includes, with system includes, so that we can produce some
             # compile command for the entire universe of files that clangd/clang-tidy might discover.
 
-            # Create a temporary file as 'source.cc.cc_meta_all_includes_for_target_name' because the same
-            # source could appear in multiple targets (naughty!).
             all_incl_file = ctx.actions.declare_file(
-                f_pkg_rel_path + ".cc_meta_all_includes_for_" + target.label.name,
+                f_meta_path + ".cc_meta_all_includes_for_" + target.label.name,
             )
             all_incl_files.append(all_incl_file)
 
@@ -835,7 +835,7 @@ def _cc_meta_aspect_impl(target, ctx):
             # direct includes, and all resolved includes to sort out what we include
             # that should/does come from a dep versus the system (built-in / sysroot).
             dep_sys_imports_file = ctx.actions.declare_file(
-                f_pkg_rel_path +
+                f_meta_path +
                 ".cc_meta_dep_sys_imports_for_" +
                 target.label.name +
                 ".json",
