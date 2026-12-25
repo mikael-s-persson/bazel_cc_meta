@@ -553,6 +553,34 @@ def _cc_meta_aspect_impl(target, ctx):
             unsupported_features = ["module_maps"] + ctx.disabled_features,
         )
 
+    # Merge compilation contexts from implementation_deps so private dependencies'
+    # include paths, defines, and headers are available to preprocessing and compile_commands.
+    comp_ctx = target[CcInfo].compilation_context
+    impl_comp_ctxs = []
+    if hasattr(ctx.rule.attr, "implementation_deps"):
+        for dep in ctx.rule.attr.implementation_deps:
+            if CcInfo in dep:
+                impl_comp_ctxs.append(dep[CcInfo].compilation_context)
+
+    all_includes = depset(transitive = [comp_ctx.includes] + [c.includes for c in impl_comp_ctxs])
+    all_quote_includes = depset(transitive = [comp_ctx.quote_includes] + [c.quote_includes for c in impl_comp_ctxs])
+    all_system_includes = depset(
+        transitive = [
+            comp_ctx.system_includes,
+            comp_ctx.external_includes,
+        ] + [c.system_includes for c in impl_comp_ctxs] + [c.external_includes for c in impl_comp_ctxs],
+    )
+    all_framework_includes = depset(
+        transitive = [comp_ctx.framework_includes] + [c.framework_includes for c in impl_comp_ctxs],
+    )
+    all_defines = depset(
+        transitive = [
+            comp_ctx.defines,
+            comp_ctx.local_defines,
+        ] + [c.defines for c in impl_comp_ctxs],
+    )
+    all_headers = depset(transitive = [comp_ctx.headers] + [c.headers for c in impl_comp_ctxs])
+
     # Create a json with the different lists of include directories.
     incl_dir_lists_file = None
     if buildable_files:
@@ -569,15 +597,9 @@ def _cc_meta_aspect_impl(target, ctx):
                 )
         incl_dir_lists = {
             "builtin_dirs": cc_toolchain.built_in_include_directories,
-            "include_dirs": target[CcInfo].compilation_context.includes.to_list(),
-            "iquote_dirs": target[CcInfo].compilation_context.quote_includes.to_list(),
-            "isystem_dirs": depset(
-                [],
-                transitive = [
-                    target[CcInfo].compilation_context.system_includes,
-                    target[CcInfo].compilation_context.external_includes,
-                ],
-            ).to_list(),
+            "include_dirs": all_includes.to_list(),
+            "iquote_dirs": all_quote_includes.to_list(),
+            "isystem_dirs": all_system_includes.to_list(),
             "strip_dirs": strip_dirs,
         }
         incl_dir_lists_file = ctx.actions.declare_file(
@@ -787,21 +809,11 @@ def _cc_meta_aspect_impl(target, ctx):
                                      ["-M", "-MF", all_incl_file.path, "-E", "-MG"] +
                                      rule_flags,
                 source_file = f.path,
-                include_directories = target[CcInfo].compilation_context.includes,
-                quote_include_directories = target[CcInfo].compilation_context.quote_includes,
-                system_include_directories = depset(
-                    transitive = [
-                        target[CcInfo].compilation_context.system_includes,
-                        target[CcInfo].compilation_context.external_includes,
-                    ],
-                ),
-                framework_include_directories = target[CcInfo].compilation_context.framework_includes,
-                preprocessor_defines = depset(
-                    transitive = [
-                        target[CcInfo].compilation_context.defines,
-                        target[CcInfo].compilation_context.local_defines,
-                    ],
-                ),
+                include_directories = all_includes,
+                quote_include_directories = all_quote_includes,
+                system_include_directories = all_system_includes,
+                framework_include_directories = all_framework_includes,
+                preprocessor_defines = all_defines,
             )
             cc_all_incl_command_line = cc_common.get_memory_inefficient_command_line(
                 feature_configuration = feature_configuration,
@@ -825,7 +837,7 @@ def _cc_meta_aspect_impl(target, ctx):
                     [f],
                     transitive = [
                         cc_toolchain.all_files,
-                        target[CcInfo].compilation_context.headers,
+                        all_headers,
                     ],
                 ),
                 outputs = [all_incl_file],
@@ -876,23 +888,15 @@ def _cc_meta_aspect_impl(target, ctx):
             cc_toolchain = cc_toolchain,
             user_compile_flags = user_flags + rule_flags,
             source_file = f.path,
-            include_directories = target[CcInfo].compilation_context.includes,
-            quote_include_directories = target[CcInfo].compilation_context.quote_includes,
+            include_directories = all_includes,
+            quote_include_directories = all_quote_includes,
             system_include_directories = depset(
                 # Include built-in include directories in case of cross-compilation.
                 cc_toolchain.built_in_include_directories if any_rel_path else [],
-                transitive = [
-                    target[CcInfo].compilation_context.system_includes,
-                    target[CcInfo].compilation_context.external_includes,
-                ],
+                transitive = [all_system_includes],
             ),
-            framework_include_directories = target[CcInfo].compilation_context.framework_includes,
-            preprocessor_defines = depset(
-                transitive = [
-                    target[CcInfo].compilation_context.defines,
-                    target[CcInfo].compilation_context.local_defines,
-                ],
-            ),
+            framework_include_directories = all_framework_includes,
+            preprocessor_defines = all_defines,
         )
         cc_cmd_command_line = cc_common.get_memory_inefficient_command_line(
             feature_configuration = feature_configuration,
