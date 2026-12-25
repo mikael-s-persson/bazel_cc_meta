@@ -73,6 +73,8 @@ def make_cc_meta_deviations(name, deviations = {}, **kwargs):
                   paths that cc_meta discovered for that target. This can be used for
                   false-negatives, unusual include path specifications or deeply-wrapped
                   targets.
+     - "module_exports": a list of C++20 module names that should be added to the set
+                         of module exports that cc_meta discovered for that target.
      - "alwaysused": a bool to signal that this target should always be considered as
                      used, even if the dependent is not including any of its headers. By
                      default, targets with the attribute "alwayslink = True" will be
@@ -184,6 +186,7 @@ def _filter_args_for_incl_compile_clang(cli_args):
 #  - Bazel treats all headers (.h) as C++ headers (C headers must be C++-compatible)
 #  - Bazel doesn't accept sources or headers that are not pre-processed (e.g., .i, .ii).
 _CC_SOURCE = ["cc", "cpp", "cxx", "c++", "C", "cu", "cl", "cppmap"]
+_CC_MODULE_INTERFACE = ["cppm", "ccm", "cxxm", "c++m", "ixx"]
 _C_SOURCE = ["c"]
 _OBJC_SOURCE = ["m"]
 _OBJCPP_SOURCE = ["mm", "M"]
@@ -248,6 +251,12 @@ def _get_action_from_lang_spec(opts):
                 result = opt_as_action
     return result
 
+def _has_explicit_x_flag(opts):
+    for opt in opts:
+        if opt == "-x" or opt.startswith("-x"):
+            return True
+    return False
+
 def _cc_meta_aspect_impl(target, ctx):
     # Declare all the outputs up-top.
     comb_incl_file = ctx.actions.declare_file(
@@ -301,6 +310,10 @@ def _cc_meta_aspect_impl(target, ctx):
     if "exports" in target_deviation_rules:
         public_header_paths.extend(target_deviation_rules["exports"])
 
+    deviation_module_exports = []
+    if "module_exports" in target_deviation_rules:
+        deviation_module_exports.extend(target_deviation_rules["module_exports"])
+
     # Add exports from direct dependencies if this target's deviation tells us to.
     hasfwdtag = (
         hasattr(ctx.rule.attr, "tags") and
@@ -309,11 +322,19 @@ def _cc_meta_aspect_impl(target, ctx):
     hasfwddev = (
         "forward_exports" in target_deviation_rules
     ) and target_deviation_rules["forward_exports"]
+    forwarded_exports_files = []
     if hasfwdtag or hasfwddev:
         for dep in ctx.rule.attr.deps:
             if not CcMetaInfo in dep:
                 continue
             public_header_paths.extend(dep[CcMetaInfo].direct_exports)
+            forwarded_exports_files.append(dep[CcMetaInfo].direct_exports_json)
+
+    # Collect C++20 module interface files if the rule defines them.
+    module_interface_files = []
+    if hasattr(ctx.rule.attr, "module_interfaces"):
+        for src in ctx.rule.attr.module_interfaces:
+            module_interface_files.extend(src.files.to_list())
 
     # We will skip targets that have a designated tag or deviation.
     target_should_skip = False
@@ -397,20 +418,43 @@ def _cc_meta_aspect_impl(target, ctx):
         target_alwaysused = True
         target_should_skip = True
 
-    # The list of exports is ready, no analysis required, write it.
-    ctx.actions.write(
-        output = pub_hdrs_file,
-        content = json.encode_indent(
-            [
-                {
-                    "alwaysused": target_alwaysused,
-                    "exports": collections.uniq(public_header_paths),
-                    "target": target_qualified_name,
-                },
-            ],
-            indent = "  ",
-        ),
-    )
+    # The list of exports is ready (scan module_interfaces if present, or forward module exports).
+    if (not target_should_skip) and (module_interface_files or forwarded_exports_files):
+        scan_mod_exp_args = ctx.actions.args()
+        scan_mod_exp_args.add("--mode", "exports")
+        scan_mod_exp_args.add("--output", pub_hdrs_file)
+        scan_mod_exp_args.add("--target", target_qualified_name)
+        if target_alwaysused:
+            scan_mod_exp_args.add("--alwaysused")
+        for hdr_exp in collections.uniq(public_header_paths):
+            scan_mod_exp_args.add("--header-export", hdr_exp)
+        for mod_exp in collections.uniq(deviation_module_exports):
+            scan_mod_exp_args.add("--deviation-module-export", mod_exp)
+        for fwd_file in forwarded_exports_files:
+            scan_mod_exp_args.add("--forward-exports", fwd_file)
+        scan_mod_exp_args.add_all(module_interface_files)
+        ctx.actions.run(
+            mnemonic = "CcScanModuleExports",
+            executable = ctx.executable._scan_cpp_modules,
+            arguments = [scan_mod_exp_args],
+            inputs = depset(module_interface_files + forwarded_exports_files),
+            outputs = [pub_hdrs_file],
+        )
+    else:
+        ctx.actions.write(
+            output = pub_hdrs_file,
+            content = json.encode_indent(
+                [
+                    {
+                        "alwaysused": target_alwaysused,
+                        "exports": collections.uniq(public_header_paths),
+                        "module_exports": collections.uniq(deviation_module_exports),
+                        "target": target_qualified_name,
+                    },
+                ],
+                indent = "  ",
+            ),
+        )
 
     # The output for a skipped target is essentially just the list of exports, the rest is empty.
     # Skipping means we should not attempt to parse any of its source files, and so, we cannot
@@ -463,12 +507,21 @@ def _cc_meta_aspect_impl(target, ctx):
             ),
         ]
 
-    # Assemble list of buildable files (srcs and hdrs)
+    # Assemble list of buildable files (srcs, module_interfaces, and hdrs)
     buildable_files = []
+    module_scannable_files = []
 
     if hasattr(ctx.rule.attr, "srcs"):
         for src in ctx.rule.attr.srcs:
-            buildable_files.extend(src.files.to_list())
+            src_files = src.files.to_list()
+            buildable_files.extend(src_files)
+            for sf in src_files:
+                if (sf.extension in _CC_SOURCE) or (sf.extension in _CC_MODULE_INTERFACE):
+                    module_scannable_files.append(sf)
+
+    if module_interface_files:
+        buildable_files.extend(module_interface_files)
+        module_scannable_files.extend(module_interface_files)
 
     # Check if it looks like we have an objective-c[++] library.
     is_target_objc = False
@@ -479,7 +532,7 @@ def _cc_meta_aspect_impl(target, ctx):
         if f.extension in _OBJC_SOURCE or f.extension in _OBJCPP_SOURCE:
             is_target_objc = True
             break
-        if f.extension in _C_SOURCE or f.extension in _CC_SOURCE:
+        if (f.extension in _C_SOURCE) or (f.extension in _CC_SOURCE) or (f.extension in _CC_MODULE_INTERFACE):
             is_target_objc = False
             break
 
@@ -555,7 +608,8 @@ def _cc_meta_aspect_impl(target, ctx):
         # It would be too easy if Bazel would have functions in cc_common that do this.
 
         # Figure out what compilation options we need.
-        user_flags = ctx.fragments.cpp.copts
+        is_module_interface = (f in module_interface_files) or (f.extension in _CC_MODULE_INTERFACE)
+        user_flags = list(ctx.fragments.cpp.copts)
         rule_flags = []
         rule_flags += ctx.rule.attr.copts
         if (
@@ -567,6 +621,7 @@ def _cc_meta_aspect_impl(target, ctx):
             rule_flags += ctx.rule.attr.conlyopts
         elif (
             (f.extension in _CC_SOURCE) or
+            is_module_interface or
             (f.extension in _CC_HEADER) or
             (f.extension in _OBJCPP_SOURCE)
         ):
@@ -591,12 +646,15 @@ def _cc_meta_aspect_impl(target, ctx):
             else:
                 action_name = CPP_COMPILE_ACTION_NAME
                 user_flags += ["-x", "c++-header"]
+        elif is_module_interface and not _has_explicit_x_flag(rule_flags + user_flags):
+            action_name = CPP_COMPILE_ACTION_NAME
+            user_flags += ["-x", "c++-module"]
 
         # If all else fails, imply action from file extension.
         if not action_name:
             if f.extension in _C_SOURCE:
                 action_name = C_COMPILE_ACTION_NAME
-            elif f.extension in _CC_SOURCE:
+            elif (f.extension in _CC_SOURCE) or is_module_interface:
                 action_name = CPP_COMPILE_ACTION_NAME
             elif f.extension in _OBJC_SOURCE:
                 action_name = OBJC_COMPILE_ACTION_NAME
@@ -886,6 +944,25 @@ def _cc_meta_aspect_impl(target, ctx):
         content = json.encode_indent(comp_cmd_list, indent = "  "),
     )
 
+    # Scan C++20 module imports across non-header, non-assembler source and module interface files.
+    mod_imports_file = None
+    if (not _is_external(ctx)) and module_scannable_files:
+        mod_imports_file = ctx.actions.declare_file(
+            ctx.rule.attr.name + "_cc_meta_module_imports.json",
+        )
+        scan_mod_imp_args = ctx.actions.args()
+        scan_mod_imp_args.add("--mode", "imports")
+        scan_mod_imp_args.add("--output", mod_imports_file)
+        scan_mod_imp_args.add("--target", target_qualified_name)
+        scan_mod_imp_args.add_all(module_scannable_files)
+        ctx.actions.run(
+            mnemonic = "CcScanModuleImports",
+            executable = ctx.executable._scan_cpp_modules,
+            arguments = [scan_mod_imp_args],
+            inputs = depset(module_scannable_files),
+            outputs = [mod_imports_file],
+        )
+
     # Now, we can eagerly inspect the imports and exports to detect dependency issues.
     # We do this here because we have all the information propagated and cached by Bazel,
     # if we did this later (e.g., in a bazel run) we'd have to stupidly go through everything.
@@ -899,6 +976,8 @@ def _cc_meta_aspect_impl(target, ctx):
                 [
                     {
                         "matches": {},
+                        "module_matches": {},
+                        "module_not_found": [],
                         "not_found": [],
                         "target": target_qualified_name,
                         "unused": [],
@@ -912,6 +991,10 @@ def _cc_meta_aspect_impl(target, ctx):
         # so that will make all its deps appear unused, so we just remove them.
         # We should still detect 'not_found' includes, so we still need to run the checker.
         check_dir_exports_args = ctx.actions.args()
+        check_inputs = [pub_hdrs_file, comb_incl_file]
+        if mod_imports_file:
+            check_dir_exports_args.add("--module-imports", mod_imports_file)
+            check_inputs.append(mod_imports_file)
         check_dir_exports_args.add(pub_hdrs_file)
         check_dir_exports_args.add(comb_incl_file)
         check_dir_exports_args.add(deps_issues_file)
@@ -919,20 +1002,28 @@ def _cc_meta_aspect_impl(target, ctx):
             mnemonic = "CcCheckDirectDepsExports",
             executable = ctx.executable._check_direct_deps_exports,
             arguments = [check_dir_exports_args],
-            inputs = depset([pub_hdrs_file] + [comb_incl_file]),
+            inputs = depset(check_inputs),
             outputs = [deps_issues_file],
         )
     else:
         # Check for dependency issues.
-        # Gather the list of exports files from CcMetaInfo of direct dependencies.
+        # Gather the list of exports files from CcMetaInfo of direct dependencies
+        # (both public deps and private implementation_deps).
+        all_direct_deps = list(ctx.rule.attr.deps)
+        if hasattr(ctx.rule.attr, "implementation_deps"):
+            all_direct_deps.extend(ctx.rule.attr.implementation_deps)
         deps_direct_exports = []
-        for dep in ctx.rule.attr.deps:
+        for dep in all_direct_deps:
             if not CcMetaInfo in dep:
                 continue
             deps_direct_exports.append(dep[CcMetaInfo].direct_exports_json)
 
         # Check includes against exports from target itself and its direct dependencies.
         check_dir_exports_args = ctx.actions.args()
+        check_inputs = deps_direct_exports + [pub_hdrs_file, comb_incl_file]
+        if mod_imports_file:
+            check_dir_exports_args.add("--module-imports", mod_imports_file)
+            check_inputs.append(mod_imports_file)
         check_dir_exports_args.add_all(deps_direct_exports)
         check_dir_exports_args.add(pub_hdrs_file)
         check_dir_exports_args.add(comb_incl_file)
@@ -941,7 +1032,7 @@ def _cc_meta_aspect_impl(target, ctx):
             mnemonic = "CcCheckDirectDepsExports",
             executable = ctx.executable._check_direct_deps_exports,
             arguments = [check_dir_exports_args],
-            inputs = depset(deps_direct_exports + [pub_hdrs_file] + [comb_incl_file]),
+            inputs = depset(check_inputs),
             outputs = [deps_issues_file],
         )
 
@@ -985,7 +1076,7 @@ def cc_meta_aspect_factory(deviations = [], skipped_tags = []):
     """
     return aspect(
         implementation = _cc_meta_aspect_impl,
-        attr_aspects = ["deps"],
+        attr_aspects = ["deps", "implementation_deps"],
         required_providers = [CcInfo],
         provides = [OutputGroupInfo, CcMetaInfo],
         fragments = ["cpp"],
@@ -1020,6 +1111,12 @@ def cc_meta_aspect_factory(deviations = [], skipped_tags = []):
                 executable = True,
                 cfg = "exec",
                 doc = "Run a command with stdout to /dev/null.",
+            ),
+            "_scan_cpp_modules": attr.label(
+                default = Label("@bazel_cc_meta//cc_meta:scan_cpp_modules"),
+                executable = True,
+                cfg = "exec",
+                doc = "Tool for scanning C++20 module exports and imports.",
             ),
             "_skipped_tags": attr.string_list(
                 default = skipped_tags + _CC_META_DEFAULT_SKIPPED_TAGS,

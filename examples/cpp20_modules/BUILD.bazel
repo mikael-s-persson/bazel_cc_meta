@@ -1,0 +1,53 @@
+load("@bazel_cc_meta//cc_meta:cc_meta.bzl", "refresh_cc_meta")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+cc_library(
+    name = "lowest_impl",
+    module_interfaces = [
+        "lowest.cppm",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Wrapper target mirroring std_module in monorepo: forwards module_exports.
+cc_library(
+    name = "lowest",
+    tags = ["cc_meta_forward_exports"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lowest_impl",
+    ],
+)
+
+cc_library(
+    name = "middle",
+    srcs = [
+        "middle.cpp",
+    ],
+    module_interfaces = [
+        "middle.cppm",
+        "middle_part.cppm",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lowest",
+    ],
+)
+
+cc_binary(
+    name = "middle_printer",
+    srcs = [
+        "middle_printer.cpp",
+    ],
+    deps = [
+        ":middle",
+    ],
+)
+
+# bazel run --config=clang //examples/cpp20_modules:refresh -- --config=clang --experimental_cpp_modules --features=cpp_modules --cxxopt=-std=c++20
+# Expecting empty dependency_issues.json
+refresh_cc_meta(
+    name = "refresh",
+    targets = ["//examples/cpp20_modules:all"],
+    visibility = ["//visibility:public"],
+)

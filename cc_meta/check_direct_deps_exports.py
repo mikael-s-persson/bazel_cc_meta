@@ -31,6 +31,11 @@ def main():
         prog="CheckDirectDepsExports",
         description="Check the include lists for several includes dumps (-MF).",
     )
+    parser.add_argument(
+        "--module-imports",
+        default="",
+        help="Optional JSON file with C++20 module imports for the target.",
+    )
     parser.add_argument("file_list", nargs="*")
     args = parser.parse_args()
     print(args.file_list)
@@ -50,10 +55,28 @@ def main():
             deps_exports.append(dep_exports)
 
     exports_to_deps = []
+    module_exports_to_deps = []
     for dep_exports in deps_exports:
         for dep_export in dep_exports["exports"]:
             exports_to_deps.append((dep_export, dep_exports["target"]))
+        for dep_mod_export in dep_exports.get("module_exports", []):
+            module_exports_to_deps.append((dep_mod_export, dep_exports["target"]))
     exports_to_deps.sort()
+    module_exports_to_deps.sort()
+
+    # Optional C++20 module imports for the target.
+    target_module_imports_by_target = {}
+    if args.module_imports:
+        mod_data = read_json_file(args.module_imports)
+        if not isinstance(mod_data, list):
+            mod_data = [mod_data]
+        for entry in mod_data:
+            if "target" in entry:
+                _add_or_fuse_with_set(
+                    entry["target"],
+                    {(imp, "") for imp in entry.get("module_imports", [])},
+                    target_module_imports_by_target,
+                )
 
     # Expecting only one target, but why not support a list (stored as a list anyway)
     targets_imports = read_json_file(args.file_list[-2])
@@ -74,6 +97,11 @@ def main():
                 set([(imp, "") for imp in target_imports["ambiguous_imports"]]),
                 targets_ambiguous_imports_by_target,
             )
+
+    # Ensure targets that only have module imports (e.g. no header includes) are checked.
+    for mod_target_name in target_module_imports_by_target:
+        if mod_target_name not in targets_imports_by_target:
+            targets_imports_by_target[mod_target_name] = set()
 
     targets_deps_issues = []
     for target_name, target_imports_set in targets_imports_by_target.items():
@@ -142,6 +170,31 @@ def main():
             else:
                 imp_matches.update({imp_path: imp_dep})
 
+        # Check C++20 module imports against direct dependencies' module_exports.
+        target_module_imports_list = sorted(
+            target_module_imports_by_target.get(target_name, set())
+        )
+        mod_imp_i = 0
+        mod_exp_i = 0
+        while mod_imp_i < len(target_module_imports_list) and mod_exp_i < len(
+            module_exports_to_deps
+        ):
+            mod_imp_i, mod_exp_i = _find_import_dep_mark_used(
+                target_module_imports_list,
+                module_exports_to_deps,
+                deps_usage,
+                mod_imp_i,
+                mod_exp_i,
+            )
+
+        mod_matches = {}
+        mod_not_found = []
+        for mod_name, mod_dep in target_module_imports_list:
+            if not mod_dep:
+                mod_not_found.append(mod_name)
+            else:
+                mod_matches.update({mod_name: mod_dep})
+
         dep_unused = []
         for dep_name, dep_used in deps_usage.items():
             if not dep_used["used"]:
@@ -152,6 +205,8 @@ def main():
                 "target": target_name,
                 "matches": imp_matches,
                 "not_found": imp_not_found,
+                "module_matches": mod_matches,
+                "module_not_found": mod_not_found,
                 "unused": dep_unused,
                 "ambiguous": ambiguous,
             }

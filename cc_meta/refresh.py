@@ -71,6 +71,11 @@ _SOURCE_EXTENSIONS = {
     ".c",
     ".cc",
     ".cpp",
+    ".cppm",
+    ".ccm",
+    ".cxxm",
+    ".c++m",
+    ".ixx",
     ".cxx",
     ".c++",
     ".C",
@@ -233,7 +238,7 @@ def _gather_cc_meta(
                 {
                     di["target"]: di
                     for di in target_deps_issues_list
-                    if di["not_found"] or di["unused"]
+                    if di["not_found"] or di.get("module_not_found") or di["unused"]
                 }
             )
             for di in target_deps_issues_list:

@@ -58,6 +58,12 @@ py_binary(
     visibility = ["//visibility:public"],
 )
 
+py_binary(
+    name = "scan_cpp_modules",
+    srcs = ["scan_cpp_modules.py"],
+    visibility = ["//visibility:public"],
+)
+
 sh_binary(
     name = "run_suppress_stdout",
     srcs = ["run_suppress_stdout.sh"],

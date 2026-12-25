@@ -88,12 +88,20 @@ def main():
         exports_by_target = json.load(f)
 
     targets_by_export = {}
+    targets_by_module_export = {}
     for t, e in exports_by_target.items():
         for incl_path in e["exports"]:
             if incl_path not in targets_by_export:
                 targets_by_export.update({incl_path: [t]})
                 continue
             targets_by_export.update({incl_path: targets_by_export[incl_path] + [t]})
+        for mod_name in e.get("module_exports", []):
+            if mod_name not in targets_by_module_export:
+                targets_by_module_export.update({mod_name: [t]})
+                continue
+            targets_by_module_export.update(
+                {mod_name: targets_by_module_export[mod_name] + [t]}
+            )
 
     for t, di in deps_issues.items():
         resolved_target = _resolve_target_name(t)
@@ -146,7 +154,43 @@ def main():
                 buildozer_add.append(resolved_targets[new_target])
             except ValueError:
                 buildozer_add.append(new_target)
+        for nf in di.get("module_not_found", []):
+            if (
+                nf not in targets_by_module_export
+            ) or (not targets_by_module_export[nf]):
+                print(f"Could not find target for module '{nf}'!")
+                if not args.noninteractive:
+                    new_target = input("Please enter target name (or enter to skip): ")
+                    if new_target:
+                        buildozer_add.append(new_target)
+                continue
+            if len(targets_by_module_export[nf]) == 1:
+                buildozer_add.append(
+                    _resolve_target_name(targets_by_module_export[nf][0])
+                )
+                continue
+            resolved_targets = [
+                _resolve_target_name(nt) for nt in targets_by_module_export[nf]
+            ]
+            new_target = None
+            if args.noninteractive:
+                print(f"Multiple targets for module '{nf}'. Skipping.")
+            else:
+                print(f"Multiple targets for module '{nf}'. Options are:")
+                for i in range(len(resolved_targets)):
+                    print(f"{i}: {resolved_targets[i]}")
+                new_target = input(
+                    "Please enter option number or target name (or enter to skip): "
+                )
+            if not new_target:
+                continue
+            try:
+                new_target = int(new_target)
+                buildozer_add.append(resolved_targets[new_target])
+            except ValueError:
+                buildozer_add.append(new_target)
         if buildozer_add:
+            buildozer_add = list(dict.fromkeys(buildozer_add))
             subprocess.run(
                 [
                     args.buildozer,
