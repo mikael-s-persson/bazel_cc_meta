@@ -6,6 +6,7 @@ load(
     "@rules_cc//cc:action_names.bzl",
     "ASSEMBLE_ACTION_NAME",
     "CPP_COMPILE_ACTION_NAME",
+    "CPP_MODULE_DEPS_SCANNING_ACTION_NAME",
     "C_COMPILE_ACTION_NAME",
     "OBJCPP_COMPILE_ACTION_NAME",
     "OBJC_COMPILE_ACTION_NAME",
@@ -418,29 +419,10 @@ def _cc_meta_aspect_impl(target, ctx):
         target_alwaysused = True
         target_should_skip = True
 
-    # The list of exports is ready (scan module_interfaces if present, or forward module exports).
-    if (not target_should_skip) and (module_interface_files or forwarded_exports_files):
-        scan_mod_exp_args = ctx.actions.args()
-        scan_mod_exp_args.add("--mode", "exports")
-        scan_mod_exp_args.add("--output", pub_hdrs_file)
-        scan_mod_exp_args.add("--target", target_qualified_name)
-        if target_alwaysused:
-            scan_mod_exp_args.add("--alwaysused")
-        for hdr_exp in collections.uniq(public_header_paths):
-            scan_mod_exp_args.add("--header-export", hdr_exp)
-        for mod_exp in collections.uniq(deviation_module_exports):
-            scan_mod_exp_args.add("--deviation-module-export", mod_exp)
-        for fwd_file in forwarded_exports_files:
-            scan_mod_exp_args.add("--forward-exports", fwd_file)
-        scan_mod_exp_args.add_all(module_interface_files)
-        ctx.actions.run(
-            mnemonic = "CcScanModuleExports",
-            executable = ctx.executable._scan_cpp_modules,
-            arguments = [scan_mod_exp_args],
-            inputs = depset(module_interface_files + forwarded_exports_files),
-            outputs = [pub_hdrs_file],
-        )
-    else:
+    # The output for a skipped target is essentially just the list of exports, the rest is empty.
+    # Skipping means we should not attempt to parse any of its source files, and so, we cannot
+    # create a usable compilation command, nor discover what it tries to include.
+    if target_should_skip:
         ctx.actions.write(
             output = pub_hdrs_file,
             content = json.encode_indent(
@@ -455,11 +437,6 @@ def _cc_meta_aspect_impl(target, ctx):
                 indent = "  ",
             ),
         )
-
-    # The output for a skipped target is essentially just the list of exports, the rest is empty.
-    # Skipping means we should not attempt to parse any of its source files, and so, we cannot
-    # create a usable compilation command, nor discover what it tries to include.
-    if target_should_skip:
         ctx.actions.write(
             output = comb_incl_file,
             content = json.encode_indent([], indent = "  "),
@@ -615,7 +592,15 @@ def _cc_meta_aspect_impl(target, ctx):
     incl_files = []
     all_incl_files = []
     dep_sys_imports_files = []
+    module_interface_ddi_files = []
+    module_scannable_ddi_files = []
     comp_cmd_list = []
+    scanner_tool = ""
+    if buildable_files:
+        scanner_tool = cc_common.get_tool_for_action(
+            feature_configuration = feature_configuration,
+            action_name = CPP_MODULE_DEPS_SCANNING_ACTION_NAME,
+        )
     for f in buildable_files:
         # The following bit emulates Bazel's logic to recognize the language of "cc" sources and headers.
         # Worked out from cc_helper.bzl and CcCompilationHelper.java sources of Bazel.
@@ -916,6 +901,104 @@ def _cc_meta_aspect_impl(target, ctx):
             },
         )
 
+        # Scan C++20 module dependencies via the toolchain's c++-module-deps-scanning action
+        # (P1689 JSON). Run on module_interfaces even for external targets (to collect
+        # module_exports), and on C++ sources for non-external targets (to collect module_imports).
+        need_ddi_for_exports = is_module_interface
+        need_ddi_for_imports = (not _is_external(ctx)) and ((f in module_scannable_files) or is_module_interface)
+        if scanner_tool and (need_ddi_for_exports or need_ddi_for_imports):
+            if paths.starts_with(f.short_path, target.label.package):
+                f_ddi_rel_path = paths.relativize(f.short_path, target.label.package)
+            else:
+                f_ddi_rel_path = paths.join(
+                    target.label.package,
+                    "%x" % abs(hash(f.dirname)),
+                    f.basename,
+                )
+            ddi_file = ctx.actions.declare_file(
+                paths.join(target.label.name + "_cc_meta", f_ddi_rel_path + ".cc_meta.ddi"),
+            )
+            scan_compile_variables = cc_common.create_compile_variables(
+                feature_configuration = feature_configuration,
+                cc_toolchain = cc_toolchain,
+                user_compile_flags = user_flags + rule_flags,
+                source_file = f.path,
+                output_file = ddi_file.path,
+                include_directories = all_includes,
+                quote_include_directories = all_quote_includes,
+                system_include_directories = all_system_includes,
+                framework_include_directories = all_framework_includes,
+                preprocessor_defines = all_defines,
+            )
+            scan_command_line = cc_common.get_memory_inefficient_command_line(
+                feature_configuration = feature_configuration,
+                action_name = CPP_MODULE_DEPS_SCANNING_ACTION_NAME,
+                variables = scan_compile_variables,
+            )
+            scan_env = cc_common.get_environment_variables(
+                feature_configuration = feature_configuration,
+                action_name = CPP_MODULE_DEPS_SCANNING_ACTION_NAME,
+                variables = scan_compile_variables,
+            )
+            scan_args = ctx.actions.args()
+            scan_args.add_all(scan_command_line)
+            ctx.actions.run(
+                mnemonic = "CcScanModuleDeps",
+                executable = scanner_tool,
+                arguments = [scan_args],
+                env = scan_env,
+                inputs = depset(
+                    [f],
+                    transitive = [
+                        cc_toolchain.all_files,
+                        all_headers,
+                    ],
+                ),
+                outputs = [ddi_file],
+            )
+            if need_ddi_for_exports:
+                module_interface_ddi_files.append(ddi_file)
+            if need_ddi_for_imports:
+                module_scannable_ddi_files.append(ddi_file)
+
+    # Write target exports (aggregating P1689 module exports if present or forwarding).
+    if module_interface_ddi_files or forwarded_exports_files:
+        scan_mod_exp_args = ctx.actions.args()
+        scan_mod_exp_args.add("--mode", "exports")
+        scan_mod_exp_args.add("--output", pub_hdrs_file)
+        scan_mod_exp_args.add("--target", target_qualified_name)
+        if target_alwaysused:
+            scan_mod_exp_args.add("--alwaysused")
+        for hdr_exp in collections.uniq(public_header_paths):
+            scan_mod_exp_args.add("--header-export", hdr_exp)
+        for mod_exp in collections.uniq(deviation_module_exports):
+            scan_mod_exp_args.add("--deviation-module-export", mod_exp)
+        for fwd_file in forwarded_exports_files:
+            scan_mod_exp_args.add("--forward-exports", fwd_file)
+        scan_mod_exp_args.add_all(module_interface_ddi_files)
+        ctx.actions.run(
+            mnemonic = "CcScanModuleExports",
+            executable = ctx.executable._scan_cpp_modules,
+            arguments = [scan_mod_exp_args],
+            inputs = depset(module_interface_ddi_files + forwarded_exports_files),
+            outputs = [pub_hdrs_file],
+        )
+    else:
+        ctx.actions.write(
+            output = pub_hdrs_file,
+            content = json.encode_indent(
+                [
+                    {
+                        "alwaysused": target_alwaysused,
+                        "exports": collections.uniq(public_header_paths),
+                        "module_exports": collections.uniq(deviation_module_exports),
+                        "target": target_qualified_name,
+                    },
+                ],
+                indent = "  ",
+            ),
+        )
+
     # This action combines the imports for each source file into one set of imports.
     comb_dir_imports_args = ctx.actions.args()
     comb_dir_imports_args.add_all(dep_sys_imports_files)
@@ -948,9 +1031,9 @@ def _cc_meta_aspect_impl(target, ctx):
         content = json.encode_indent(comp_cmd_list, indent = "  "),
     )
 
-    # Scan C++20 module imports across non-header, non-assembler source and module interface files.
+    # Aggregate C++20 module imports from P1689 .ddi files.
     mod_imports_file = None
-    if (not _is_external(ctx)) and module_scannable_files:
+    if (not _is_external(ctx)) and module_scannable_ddi_files:
         mod_imports_file = ctx.actions.declare_file(
             ctx.rule.attr.name + "_cc_meta_module_imports.json",
         )
@@ -958,12 +1041,12 @@ def _cc_meta_aspect_impl(target, ctx):
         scan_mod_imp_args.add("--mode", "imports")
         scan_mod_imp_args.add("--output", mod_imports_file)
         scan_mod_imp_args.add("--target", target_qualified_name)
-        scan_mod_imp_args.add_all(module_scannable_files)
+        scan_mod_imp_args.add_all(module_scannable_ddi_files)
         ctx.actions.run(
             mnemonic = "CcScanModuleImports",
             executable = ctx.executable._scan_cpp_modules,
             arguments = [scan_mod_imp_args],
-            inputs = depset(module_scannable_files),
+            inputs = depset(module_scannable_ddi_files),
             outputs = [mod_imports_file],
         )
 

@@ -1,11 +1,4 @@
-"""Lightweight C++20 module declaration and import scanner.
-
-Scans C++ source and module interface files for:
-  - Module interface declarations (`export module foo;` / `export module foo:bar;`)
-  - Module implementation declarations (`module foo;` / `module foo:bar;`)
-  - Named module imports (`import foo;` / `export import foo;`)
-  - Partition imports (`import :bar;` / `export import :bar;`), resolved using the
-    translation unit's primary module name.
+"""Aggregate P1689 JSON dependency files emitted by clang-scan-deps.
 
 Modes:
   - `exports`: Write a cc_meta exports JSON file (merging optional forwarded
@@ -16,101 +9,6 @@ Modes:
 
 import argparse
 import json
-import re
-
-# Strip C++ comments and string/char literals while preserving newlines.
-# Order matters: raw strings before normal strings, comments before literals.
-_TOKEN_RE = re.compile(
-    r"//[^\n]*"  # line comment
-    r"|/\*[\s\S]*?\*/"  # block comment
-    r'|R"([^()\s\\]*)\([\s\S]*?\)\1"'  # raw string literal
-    r'|"(?:\\.|[^"\\\n])*"'  # string literal
-    r"|'(?:\\.|[^'\\\n])*'",  # char literal
-)
-
-# Preprocessor directive line (handles backslash line continuations).
-_PREPROC_RE = re.compile(r"^[ \t]*#(?:[^\n\\]|\\\n)*", re.MULTILINE)
-
-# Module name: identifiers separated by dots, optionally followed by :partition.
-_MOD_NAME = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
-_MOD_FULL = rf"(?:{_MOD_NAME}(?::{_MOD_NAME})?)"
-_MOD_PART = rf"(?::{_MOD_NAME})"
-
-# `export module name;` or `module name;` (with optional attributes before `;`).
-_MODULE_DECL_RE = re.compile(
-    rf"(?P<export>\bexport\s+)?\bmodule\s+(?P<name>{_MOD_FULL})\s*(?:\[\[[\s\S]*?\]\])?\s*;"
-)
-
-# `export import name;` or `import name;` or `import :part;` (skipping header units <...>, "...").
-_IMPORT_DECL_RE = re.compile(
-    rf"(?:^|[;{{}}])\s*(?P<export>\bexport\s+)?\bimport\s+(?P<name>{_MOD_FULL}|{_MOD_PART})\s*(?:\[\[[\s\S]*?\]\])?\s*;",
-    re.MULTILINE,
-)
-
-
-def _strip_comments_and_strings(source: str) -> str:
-    def _replace(match: re.Match) -> str:
-        text = match.group(0)
-        if text.startswith(("//", "/*")):
-            # Preserve newlines so line-anchored regexes still work.
-            return "\n" * text.count("\n")
-        # Replace string/char literals with a neutral placeholder.
-        return '""'
-
-    stripped = _TOKEN_RE.sub(_replace, source)
-    # Remove preprocessor directive lines (e.g. #include, #define).
-    stripped = _PREPROC_RE.sub("", stripped)
-    return stripped
-
-
-def scan_file(file_path: str) -> dict:
-    """Scan a single C++ source or module interface file."""
-    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-        raw = f.read()
-
-    cleaned = _strip_comments_and_strings(raw)
-
-    provided_module: str | None = None
-    is_interface = False
-    primary_module: str | None = None
-    imports: list[str] = []
-    seen_imports: set[str] = set()
-
-    decl_match = _MODULE_DECL_RE.search(cleaned)
-    if decl_match:
-        name = decl_match.group("name")
-        # Ignore `module :private;` (private module fragment).
-        if not name.startswith(":"):
-            primary_module = name.split(":", 1)[0]
-            if decl_match.group("export"):
-                provided_module = name
-                is_interface = True
-            else:
-                # Non-partition implementation unit (`module foo;`) implicitly
-                # imports the primary module interface `foo`.
-                if ":" not in name and name not in seen_imports:
-                    imports.append(name)
-                    seen_imports.add(name)
-
-    for imp_match in _IMPORT_DECL_RE.finditer(cleaned):
-        imp_name = imp_match.group("name")
-        if imp_name.startswith(":"):
-            if primary_module:
-                resolved = f"{primary_module}{imp_name}"
-            else:
-                resolved = imp_name
-        else:
-            resolved = imp_name
-        if resolved not in seen_imports:
-            imports.append(resolved)
-            seen_imports.add(resolved)
-
-    return {
-        "source_file": file_path,
-        "module": provided_module,
-        "is_interface": is_interface,
-        "imports": imports,
-    }
 
 
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
@@ -121,6 +19,55 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
             seen.add(item)
             result.append(item)
     return result
+
+
+def _read_p1689_file(file_path: str) -> tuple[list[str], list[str], list[dict]]:
+    """Read a P1689 JSON (.ddi) file emitted by clang-scan-deps -format=p1689."""
+    with open(file_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    provides: list[str] = []
+    requires: list[str] = []
+    entries: list[dict] = []
+
+    for rule in data.get("rules", []):
+        rule_provides = rule.get("provides", [])
+        rule_requires = rule.get("requires", [])
+
+        mod_name = None
+        is_interface = False
+        source_path = None
+        for p in rule_provides:
+            logical_name = p.get("logical-name")
+            if not logical_name:
+                continue
+            source_path = p.get("source-path", source_path)
+            if p.get("is-interface", False):
+                provides.append(logical_name)
+                mod_name = logical_name
+                is_interface = True
+            elif mod_name is None:
+                mod_name = logical_name
+
+        file_imports: list[str] = []
+        for r in rule_requires:
+            # Skip header unit imports (identified by source-path without a named module).
+            logical_name = r.get("logical-name")
+            if not logical_name:
+                continue
+            file_imports.append(logical_name)
+            requires.append(logical_name)
+
+        entries.append(
+            {
+                "source_file": source_path or rule.get("primary-output", file_path),
+                "module": mod_name,
+                "is_interface": is_interface,
+                "imports": _dedupe_preserve_order(file_imports),
+            }
+        )
+
+    return provides, requires, entries
 
 
 def _run_exports_mode(args: argparse.Namespace) -> None:
@@ -135,10 +82,9 @@ def _run_exports_mode(args: argparse.Namespace) -> None:
         for entry in fwd_data:
             module_exports.extend(entry.get("module_exports", []))
 
-    for file_path in args.files:
-        info = scan_file(file_path)
-        if info["is_interface"] and info["module"]:
-            module_exports.append(info["module"])
+    for ddi_path in args.files:
+        provides, _, _ = _read_p1689_file(ddi_path)
+        module_exports.extend(provides)
 
     output = [
         {
@@ -156,10 +102,10 @@ def _run_imports_mode(args: argparse.Namespace) -> None:
     all_imports: list[str] = []
     file_entries: list[dict] = []
 
-    for file_path in args.files:
-        info = scan_file(file_path)
-        file_entries.append(info)
-        all_imports.extend(info["imports"])
+    for ddi_path in args.files:
+        _, requires, entries = _read_p1689_file(ddi_path)
+        all_imports.extend(requires)
+        file_entries.extend(entries)
 
     output = {
         "target": args.target,
@@ -173,7 +119,7 @@ def _run_imports_mode(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="ScanCppModules",
-        description="Scan C++20 module interfaces and sources for module exports and imports.",
+        description="Aggregate P1689 module dependency JSON files from clang-scan-deps.",
     )
     parser.add_argument(
         "--mode",
@@ -203,7 +149,7 @@ def main() -> None:
         action="append",
         help="Dependency exports JSON file to forward module_exports from (exports mode).",
     )
-    parser.add_argument("files", nargs="*", help="Source / module interface files to scan.")
+    parser.add_argument("files", nargs="*", help="P1689 JSON (.ddi) files to aggregate.")
     args = parser.parse_args()
 
     if args.mode == "exports":
