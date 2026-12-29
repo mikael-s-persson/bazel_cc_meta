@@ -36,6 +36,8 @@ def _get_target_list(target_patterns: list, unknown_args: list):
         # Shush logging. Just for readability.
         "--ui_event_filters=-info",
         "--noshow_progress",
+        # Keep going even if some targets fail analysis (e.g. unconfigured optional deps)
+        "--keep_going",
     ] + unknown_args
 
     # Query C++ rules below each target pattern
@@ -56,7 +58,12 @@ def _get_target_list(target_patterns: list, unknown_args: list):
 
         if target_list_cquery_process.returncode != 0:
             print(target_list_cquery_process.stderr, file=sys.stderr)
-            sys.exit(target_list_cquery_process.returncode)
+            if not target_list_cquery_process.stdout.strip():
+                sys.exit(target_list_cquery_process.returncode)
+            print(
+                "Failed to analyze all targets. Results will be partial.",
+                file=sys.stderr,
+            )
 
         target_list.update(
             set([s.split()[0] for s in target_list_cquery_process.stdout.splitlines()])
