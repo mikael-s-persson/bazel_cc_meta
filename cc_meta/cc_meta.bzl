@@ -423,6 +423,9 @@ def _cc_meta_aspect_impl(target, ctx):
     # Skipping means we should not attempt to parse any of its source files, and so, we cannot
     # create a usable compilation command, nor discover what it tries to include.
     if target_should_skip:
+        # Logical module names cannot be inferred from module_interface_files without
+        # scanning them, which skipped targets opt out of. Use deviation "module_exports"
+        # if a skipped target exports C++20 modules.
         ctx.actions.write(
             output = pub_hdrs_file,
             content = json.encode_indent(
@@ -596,7 +599,10 @@ def _cc_meta_aspect_impl(target, ctx):
     module_scannable_ddi_files = []
     comp_cmd_list = []
     scanner_tool = ""
-    if buildable_files:
+    if buildable_files and cc_common.action_is_enabled(
+        feature_configuration = feature_configuration,
+        action_name = CPP_MODULE_DEPS_SCANNING_ACTION_NAME,
+    ):
         scanner_tool = cc_common.get_tool_for_action(
             feature_configuration = feature_configuration,
             action_name = CPP_MODULE_DEPS_SCANNING_ACTION_NAME,
@@ -696,9 +702,7 @@ def _cc_meta_aspect_impl(target, ctx):
                     f.basename,
                 )
             f_meta_path = paths.join(target.label.name + "_cc_meta", f_pkg_rel_path)
-            incl_file = ctx.actions.declare_file(
-                f_meta_path + ".cc_meta_includes_for_" + target.label.name,
-            )
+            incl_file = ctx.actions.declare_file(f_meta_path + ".cc_meta_includes")
             incl_files.append(incl_file)
 
             # Remove stdlib flag, just to avoid warning when compiling/pre-processing without standard
@@ -726,12 +730,7 @@ def _cc_meta_aspect_impl(target, ctx):
                                      ["-M", "-MF", incl_file.path, "-E", "-MG"] +
                                      rule_flags,
                 source_file = f.path,
-                preprocessor_defines = depset(
-                    transitive = [
-                        target[CcInfo].compilation_context.defines,
-                        target[CcInfo].compilation_context.local_defines,
-                    ],
-                ),
+                preprocessor_defines = all_defines,
             )
             cc_incl_command_line = cc_common.get_memory_inefficient_command_line(
                 feature_configuration = feature_configuration,
@@ -770,7 +769,7 @@ def _cc_meta_aspect_impl(target, ctx):
             )
 
             incl_macros_file = ctx.actions.declare_file(
-                f_meta_path + ".cc_meta_macros_for_" + target.label.name + ".json",
+                f_meta_path + ".cc_meta_macros.json",
             )
             ctx.actions.write(
                 output = incl_macros_file,
@@ -781,7 +780,7 @@ def _cc_meta_aspect_impl(target, ctx):
             # compile command for the entire universe of files that clangd/clang-tidy might discover.
 
             all_incl_file = ctx.actions.declare_file(
-                f_meta_path + ".cc_meta_all_includes_for_" + target.label.name,
+                f_meta_path + ".cc_meta_all_includes",
             )
             all_incl_files.append(all_incl_file)
 
@@ -832,10 +831,7 @@ def _cc_meta_aspect_impl(target, ctx):
             # direct includes, and all resolved includes to sort out what we include
             # that should/does come from a dep versus the system (built-in / sysroot).
             dep_sys_imports_file = ctx.actions.declare_file(
-                f_meta_path +
-                ".cc_meta_dep_sys_imports_for_" +
-                target.label.name +
-                ".json",
+                f_meta_path + ".cc_meta_dep_sys_imports.json",
             )
             dep_sys_imports_files.append(dep_sys_imports_file)
 
@@ -969,12 +965,18 @@ def _cc_meta_aspect_impl(target, ctx):
         scan_mod_exp_args.add("--target", target_qualified_name)
         if target_alwaysused:
             scan_mod_exp_args.add("--alwaysused")
-        for hdr_exp in collections.uniq(public_header_paths):
-            scan_mod_exp_args.add("--header-export", hdr_exp)
-        for mod_exp in collections.uniq(deviation_module_exports):
-            scan_mod_exp_args.add("--deviation-module-export", mod_exp)
-        for fwd_file in forwarded_exports_files:
-            scan_mod_exp_args.add("--forward-exports", fwd_file)
+        scan_mod_exp_args.add_all(
+            collections.uniq(public_header_paths),
+            before_each = "--header-export",
+        )
+        scan_mod_exp_args.add_all(
+            collections.uniq(deviation_module_exports),
+            before_each = "--deviation-module-export",
+        )
+        scan_mod_exp_args.add_all(
+            forwarded_exports_files,
+            before_each = "--forward-exports",
+        )
         scan_mod_exp_args.add_all(module_interface_ddi_files)
         ctx.actions.run(
             mnemonic = "CcScanModuleExports",
@@ -984,6 +986,9 @@ def _cc_meta_aspect_impl(target, ctx):
             outputs = [pub_hdrs_file],
         )
     else:
+        # Reached only when no module interfaces were scanned (none present or the
+        # toolchain lacks c++-module-deps-scanning), so only deviation module_exports
+        # are known.
         ctx.actions.write(
             output = pub_hdrs_file,
             content = json.encode_indent(
