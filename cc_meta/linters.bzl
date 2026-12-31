@@ -27,11 +27,18 @@ def _clang_tidy_aspect_impl(target, ctx):
             ),
         ]
 
-    # Assemble list of buildable files (srcs and hdrs)
+    # Assemble list of buildable files (srcs, module_interfaces, and hdrs)
     buildable_files = []
 
     if hasattr(ctx.rule.attr, "srcs"):
         for src in ctx.rule.attr.srcs:
+            for f in src.files.to_list():
+                if not ctx.attr._run_on_generated and f.root.path:
+                    continue
+                buildable_files.append(f)
+
+    if hasattr(ctx.rule.attr, "module_interfaces"):
+        for src in ctx.rule.attr.module_interfaces:
             for f in src.files.to_list():
                 if not ctx.attr._run_on_generated and f.root.path:
                     continue
@@ -131,7 +138,7 @@ def clang_tidy_aspect_factory(
     """
     return aspect(
         implementation = _clang_tidy_aspect_impl,
-        attr_aspects = ["deps"],
+        attr_aspects = ["deps", "implementation_deps"],
         required_providers = [CcInfo],
         required_aspect_providers = [[CcMetaInfo]],
         requires = [cc_meta_aspect],
