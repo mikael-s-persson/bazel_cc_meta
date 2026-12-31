@@ -297,6 +297,63 @@ my_cc_meta_aspect_for_linux = cc_meta_aspect_factory(
 )
 ```
 
+## C++20 modules
+
+`bazel_cc_meta` supports Bazel's C++20 modules (`module_interfaces` on `cc_library`, module partitions,
+module implementation units, and `implementation_deps`).
+
+### Enabling
+
+Pass the same Bazel flags you use to build C++20 modules when running the refresh script:
+
+```bash
+bazel run [build_options] @bazel_cc_meta//cc_meta:refresh_all -- \
+    [build_options] --experimental_cpp_modules --features=cpp_modules --cxxopt=-std=c++20
+```
+
+See `examples/cpp20_modules` for a complete working example.
+
+### Quirks and limitations
+
+- **Wrapper targets require export forwarding**: If a target wraps another target that owns
+  `module_interfaces` (for example, a `@std_module` wrapper with `deps = [":std"]`), add
+  `tags = ["cc_meta_forward_exports"]` or `"forward_exports": True` in `make_cc_meta_deviations`
+  so `module_exports` are forwarded to consumers.
+
+- **Toolchain scanner dependency**: `bazel_cc_meta` does not bundle its own scanner; it reuses the
+  active toolchain's `c++-module-deps-scanning` action. It is as hermetic as your C++ toolchain
+  (e.g., `toolchains_llvm` provides a bundled `clang-scan-deps`, while host toolchains use the
+  system `clang-scan-deps`). If the toolchain does not enable `c++-module-deps-scanning`, module
+  scanning is skipped and traditional header analysis continues normally.
+
+- **Skipped targets need manual `module_exports`**: Because logical module names are not tied to
+  file names in C++20, targets in `module_interfaces` cannot have their `module_exports` determined
+  without scanning them. For targets skipped with `cc_meta_skip` or `"skip": True` (or when the
+  scanner is unavailable), declare exported module names explicitly via `"module_exports"` in
+  `make_cc_meta_deviations`:
+
+  ```python
+  make_cc_meta_deviations(
+      name = "my_cc_meta_deviations",
+      deviations = {
+          "@some_ext//:mod": {"module_exports": ["some.module"]},
+      },
+  )
+  ```
+
+- **No `.pcm` / `.modmap` flags in `compile_commands.json`**: By design, running the aspect does
+  not trigger compilation of module artifacts (`.pcm`). `compile_commands.json` includes
+  `-x c++-module` and the target's include/define flags, which modern `clangd` uses to scan
+  modules directly.
+
+- **Separate scanning action**: `rules_cc` does not currently expose its internal `.ddi` files via
+  a public provider, so `bazel_cc_meta` invokes the toolchain's `c++-module-deps-scanning` action
+  itself (cached independently by Bazel).
+
+- **Header unit imports**: Only named module imports (`import foo;`, `import foo:bar;`,
+  `import :part;`) are tracked; header unit imports (`import <...>;` / `import "...";`) are
+  ignored.
+
 # Linters
 
 Some linting tools are provided as addtional features of `bazel_cc_meta` for convenience and because
