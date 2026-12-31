@@ -71,12 +71,13 @@ def main():
         if not isinstance(mod_data, list):
             mod_data = [mod_data]
         for entry in mod_data:
-            if "target" in entry:
-                _add_or_fuse_with_set(
-                    entry["target"],
-                    {(imp, "") for imp in entry.get("module_imports", [])},
-                    target_module_imports_by_target,
-                )
+            if "target" not in entry:
+                continue
+            _add_or_fuse_with_set(
+                entry["target"],
+                {(imp, "") for imp in entry.get("module_imports", [])},
+                target_module_imports_by_target,
+            )
 
     # Expecting only one target, but why not support a list (stored as a list anyway)
     targets_imports = read_json_file(args.file_list[-2])
