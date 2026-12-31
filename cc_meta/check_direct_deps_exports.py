@@ -87,10 +87,6 @@ def main():
     targets_imports_by_target = {}
     targets_ambiguous_imports_by_target = {}
     for target_imports in targets_imports:
-        _add_or_fuse_with_set(
-            target_imports["target"],
-            set([(imp, "") for imp in target_imports["imports"]]),
-            targets_imports_by_target,
         if "target" not in target_imports:
             continue
         _add_or_fuse_with_set(
