@@ -91,6 +91,12 @@ def main():
             target_imports["target"],
             set([(imp, "") for imp in target_imports["imports"]]),
             targets_imports_by_target,
+        if "target" not in target_imports:
+            continue
+        _add_or_fuse_with_set(
+            target_imports["target"],
+            set([(imp, "") for imp in target_imports.get("imports", [])]),
+            targets_imports_by_target,
         )
         if "ambiguous_imports" in target_imports:
             _add_or_fuse_with_set(
